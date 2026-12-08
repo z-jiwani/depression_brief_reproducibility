@@ -1,0 +1,298 @@
+---
+title: "Meditation and Depressive Symptoms Among Adults: Analysis Code"
+format:
+  html:
+    embed-resources: true
+execute:
+  warning: false
+  message: false
+---
+
+```{r setup}
+library(dplyr)
+library(mice)
+library(lavaan)
+library(knitr)
+```
+
+## Data
+
+```{r data}
+library(here)
+df <- read.csv("depression_brief_practices_data.csv") |>
+  mutate(
+    group        = factor(randomized, 0:3,
+                          c("control", "mindfulness", "self_compassion", "gratitude")),
+    active       = as.integer(randomized != 0),
+    mindful      = as.integer(randomized == 1),
+    metta        = as.integer(randomized == 2),
+    gratitude    = as.integer(randomized == 3),
+    five_minutes = 1L - ten_minute
+  )
+
+days_items <- c("mindful_days_week_follow", "metta_days_week_follow",
+                "gratitude_days_week_follow")
+sd_neg_pre <- sd(df$negative_pre_total, na.rm = TRUE)
+
+# Practice days = days of the most-practiced type (0-7). Increased negative
+# affect = pre-post increase > 0.24 SD of baseline negative affect.
+derive <- function(d) {
+  d$days_practice_max <- do.call(pmax, c(d[days_items], na.rm = TRUE))
+  d$increased_negative_affect <-
+    as.integer((d$negative_post_total - d$negative_pre_total) / sd_neg_pre > .24)
+  d
+}
+df <- derive(df)
+```
+
+## Sample
+
+```{r sample}
+df$missing_follow <- as.integer(is.na(df$depression_follow_total))
+
+data.frame(
+  randomized         = nrow(df),
+  completed_followup = sum(df$missing_follow == 0),
+  pct_completed      = 100 * mean(df$missing_follow == 0),
+  age_mean           = mean(df$age, na.rm = TRUE),
+  age_sd             = sd(df$age, na.rm = TRUE),
+  pct_female         = 100 * mean(df$female == 1, na.rm = TRUE),
+  pct_white          = 100 * mean(df$white == 1, na.rm = TRUE),
+  pct_heterosexual   = 100 * mean(df$sexuality_het == 1, na.rm = TRUE),
+  pct_college        = 100 * mean(df$college == 1, na.rm = TRUE),
+  depression_pre_mean    = mean(df$depression_pre_total, na.rm = TRUE),
+  depression_pre_sd      = sd(df$depression_pre_total, na.rm = TRUE),
+  depression_follow_mean = mean(df$depression_follow_total, na.rm = TRUE),
+  depression_follow_sd   = sd(df$depression_follow_total, na.rm = TRUE)
+) |>
+  tidyr::pivot_longer(everything()) |>
+  kable(digits = 2)
+```
+
+## Attrition
+
+```{r attrition}
+chisq.test(table(df$group, df$missing_follow))
+
+attrition_fit <- glm(missing_follow ~ age + female + white + sexuality_het +
+                       college + depression_pre_total,
+                     family = binomial, data = df)
+
+cbind(OR = exp(coef(attrition_fit)), exp(confint(attrition_fit)),
+      P = summary(attrition_fit)$coefficients[, "Pr(>|z|)"]) |>
+  kable(digits = 3)
+```
+
+## Outliers
+
+```{r outliers}
+fu  <- df$depression_follow_total
+cut <- mean(fu, na.rm = TRUE) + c(-3, 3) * sd(fu, na.rm = TRUE)
+sum(fu < cut[1] | fu > cut[2], na.rm = TRUE)   # follow-up scores beyond ±3 SD
+```
+
+## Multiple imputation
+
+Two imputations: full sample, and meditation conditions only (speaker voice was
+not assigned in the control condition).
+
+```{r imputation}
+aux_vars <- c("positive_follow_total", "negative_follow_total",
+              "anxiety_follow_total", "anxiety_pre_total", "rss_2_pre_total")
+
+impute <- function(data, binary_vars) {
+  data <- mutate(data, across(all_of(binary_vars), \(x) factor(x, levels = 0:1)))
+  meth <- setNames(ifelse(names(data) %in% binary_vars, "logreg", "pmm"), names(data))
+  meth[colSums(is.na(data)) == 0] <- ""
+  set.seed(2026)
+  imp <- mice(data, m = 40, maxit = 20, method = meth, printFlag = FALSE)
+  lapply(complete(imp, "all"), \(d) {
+    d <- mutate(d, across(where(is.factor), \(x) as.integer(as.character(x))))
+    d$five_minutes <- 1L - d$ten_minute
+    d
+  })
+}
+
+full_vars <- c(
+  "depression_pre_total", "depression_follow_total",
+  "mindful", "metta", "gratitude", "ten_minute",
+  "positive_pre_total", "positive_post_total",
+  "negative_pre_total", "negative_post_total",
+  "difficult_experience",
+  "rss_1_pre_total", "age", "female", "white", "college", "sexuality_het",
+  days_items, aux_vars
+)
+
+active_vars <- c(
+  "depression_pre_total", "depression_follow_total",
+  "mindful", "metta", "ten_minute", "male_voice",
+  "positive_pre_total", "positive_post_total",
+  "negative_pre_total", "negative_post_total",
+  "difficult_experience", "hmp_download_follow", days_items,
+  "rss_1_pre_total", "age", "female", "white", "college", "sexuality_het",
+  aux_vars
+)
+
+imps_full <- impute(
+  df[full_vars],
+  c("mindful", "metta", "gratitude", "ten_minute", "female", "white",
+    "college", "sexuality_het", "difficult_experience")
+) |>
+  lapply(\(d) derive(mutate(d, active = as.integer(mindful | metta | gratitude))))
+
+df_active <- filter(df, active == 1)
+
+imps_active <- impute(
+  df_active[active_vars],
+  c("mindful", "metta", "ten_minute", "male_voice", "female", "white",
+    "college", "sexuality_het", "difficult_experience", "hmp_download_follow")
+) |>
+  lapply(\(d) derive(mutate(d, active = 1L)))
+```
+
+## Regression models (Table 1)
+
+All models adjust for baseline depressive symptoms. Estimates are standardized
+mean differences (outcome scaled to unit SD; binary predictors mean-centered),
+except practice days (unstandardized *b* per day).
+
+```{r models}
+prep <- function(d, f, std) {
+  vars <- all.vars(f)
+  for (v in vars) {
+    x <- d[[v]]
+    rescale <- std && (v == vars[1] || !all(x[!is.na(x)] %in% c(0, 1)))
+    d[[v]] <- as.numeric(scale(x, scale = rescale))
+  }
+  d
+}
+
+fit_model <- function(formula, terms, imps, cc, std = TRUE) {
+  f      <- as.formula(formula)
+  mi     <- summary(pool(lapply(imps, \(d) lm(f, prep(d, f, std)))), conf.int = TRUE)
+  mi_raw <- summary(pool(lapply(imps, \(d) lm(f, prep(d, f, FALSE)))))
+  cc_fit <- lm(f, prep(cc, f, std))
+  cc_ci  <- confint(cc_fit)
+  cc_raw <- summary(lm(f, prep(cc, f, FALSE)))$coefficients
+  i <- match(terms, mi$term)
+  data.frame(
+    term   = terms,
+    mi_est = mi$estimate[i], mi_lci = mi$`2.5 %`[i], mi_uci = mi$`97.5 %`[i],
+    mi_p   = mi_raw$p.value[match(terms, mi_raw$term)],
+    cc_est = coef(cc_fit)[terms], cc_lci = cc_ci[terms, 1], cc_uci = cc_ci[terms, 2],
+    cc_p   = cc_raw[terms, "Pr(>|t|)"]
+  )
+}
+
+y <- "depression_follow_total ~ depression_pre_total + "
+
+results <- bind_rows(
+  fit_model(paste0(y, "active"), "active", imps_full, df),
+  fit_model(paste0(y, "mindful + metta + gratitude"),
+            c("mindful", "metta", "gratitude"), imps_full, df),
+  fit_model(paste0(y, "five_minutes"), "five_minutes", imps_active, df_active),
+  fit_model(paste0(y, "male_voice"), "male_voice", imps_active, df_active),
+  fit_model(paste0(y, "difficult_experience"), "difficult_experience", imps_full, df),
+  fit_model(paste0(y, "increased_negative_affect"), "increased_negative_affect",
+            imps_full, df),
+  fit_model(paste0(y, "difficult_experience * active"),
+            "difficult_experience:active", imps_full, df),
+  fit_model(paste0(y, "increased_negative_affect * active"),
+            "increased_negative_affect:active", imps_full, df),
+  fit_model(paste0(y, "days_practice_max"), "days_practice_max",
+            imps_active, df_active, std = FALSE)
+)
+
+ci <- function(e, l, u) sprintf("%.3f (%.3f to %.3f)", e, l, u)
+
+results |>
+  transmute(
+    Predictor = term,
+    `Imputed: estimate (95% CI)`       = ci(mi_est, mi_lci, mi_uci),
+    `Imputed: P`                       = sprintf("%.3f", mi_p),
+    `Complete case: estimate (95% CI)` = ci(cc_est, cc_lci, cc_uci),
+    `Complete case: P`                 = sprintf("%.3f", cc_p)
+  ) |>
+  kable(row.names = FALSE)
+```
+
+## Mediation by practice days (Table 1)
+
+Imputed: Rubin's rules with Monte Carlo CIs (20,000 draws). Complete case:
+percentile bootstrap CIs (5,000 resamples).
+
+```{r mediation}
+med_vars <- c("depression_follow_total", "depression_pre_total",
+              "active", "days_practice_max")
+
+med_model <- "
+  days_practice_max       ~ a * active + depression_pre_total
+  depression_follow_total ~ cp * active + b * days_practice_max + depression_pre_total
+  indirect := a * b
+  total    := cp + a * b
+  prop     := (a * b) / (cp + a * b)
+"
+
+med_prep <- function(d) {
+  d <- d[complete.cases(d[, med_vars]), med_vars]
+  d$depression_follow_total <- d$depression_follow_total / sd(d$depression_follow_total)
+  d
+}
+
+med_funs <- function(x) {
+  ind <- x[, "a"] * x[, "b"]
+  cbind(a = x[, "a"], cp = x[, "cp"], indirect = ind,
+        total = x[, "cp"] + ind, prop = ind / (x[, "cp"] + ind))
+}
+
+# Complete case
+med_cc_data <- med_prep(df)
+set.seed(2026)
+med_cc_fit <- sem(med_model, data = med_cc_data, se = "bootstrap", bootstrap = 5000)
+med_cc <- parameterEstimates(med_cc_fit, boot.ci.type = "perc") |>
+  filter(label %in% c("a", "cp", "indirect", "total", "prop"))
+
+# Imputed
+paths   <- c("a", "b", "cp")
+mi_fits <- lapply(imps_full, \(d) sem(med_model, data = med_prep(d)))
+Q       <- t(sapply(mi_fits, \(f) coef(f)[paths]))
+m       <- nrow(Q)
+T_var   <- Reduce(`+`, lapply(mi_fits, \(f) vcov(f)[paths, paths])) / m +
+  (1 + 1 / m) * cov(Q)
+
+med_point <- colMeans(med_funs(Q))
+med_point["prop"] <- med_point["indirect"] / med_point["total"]
+
+set.seed(2026)
+med_draws <- med_funs(MASS::mvrnorm(20000, mu = colMeans(Q), Sigma = T_var))
+
+# P values for a and c' from the equivalent regressions
+med_p <- function(f) {
+  mi <- summary(pool(lapply(imps_full, \(d) lm(f, med_prep(d)))))
+  cc <- summary(lm(f, med_cc_data))$coefficients
+  c(mi = mi$p.value[mi$term == "active"], cc = cc["active", "Pr(>|t|)"])
+}
+p_a  <- med_p(days_practice_max ~ active + depression_pre_total)
+p_cp <- med_p(depression_follow_total ~ active + days_practice_max + depression_pre_total)
+
+lab <- c("a", "cp", "indirect", "total", "prop")
+i   <- match(lab, med_cc$label)
+
+data.frame(
+  Path = c("Practice days, any meditation vs control (days)", "Direct effect",
+           "Indirect effect", "Total effect", "Proportion mediated"),
+  `Imputed: estimate (95% CI)` = ci(med_point[lab],
+                                    apply(med_draws[, lab], 2, quantile, .025),
+                                    apply(med_draws[, lab], 2, quantile, .975)),
+  `Imputed: P` = c(sprintf("%.3f", c(p_a["mi"], p_cp["mi"])), "", "", ""),
+  `Complete case: estimate (95% CI)` = ci(med_cc$est[i], med_cc$ci.lower[i],
+                                          med_cc$ci.upper[i]),
+  `Complete case: P` = c(sprintf("%.3f", c(p_a["cc"], p_cp["cc"])), "", "", ""),
+  check.names = FALSE
+) |>
+  kable(row.names = FALSE)
+```
+
+```{r session-info}
+sessionInfo()
+```
